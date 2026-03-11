@@ -1,14 +1,12 @@
 """
-Caption Maker — Offline Video-to-SRT Subtitle Generator  (v2 — Optimized)
-===========================================================================
-Optimizations over v1:
-  • beam_size=1  (greedy decode — ~3-5× faster, negligible accuracy loss)
-  • condition_on_previous_text=False  (prevents context drift, faster)
-  • no_speech_threshold=0.6  (skip silent segments faster)
-  • Segments streamed live → SRT file written incrementally
-  • Real-time ETA based on audio duration vs. elapsed wall-clock time
-  • Live progress bar driven by actual audio timestamps (not fake bounce)
-  • Detected audio duration shown in UI before transcription starts
+Caption Maker — Offline Video-to-SRT Subtitle Generator  (v3 — Max CPU Speed)
+===============================================================================
+Optimizations over v2:
+  • cpu_threads=os.cpu_count()  (use ALL physical cores for CTranslate2 math)
+  • num_workers=2               (parallel segment decoding workers)
+  • temperature=0               (no fallback retries on uncertain segments)
+  • compression_ratio_threshold=2.4  (reject garbage tokens earlier)
+  • loudnorm FFmpeg filter      (audio normalisation → cleaner input = faster decode)
 
 Tech stack:
   pip install customtkinter faster-whisper ffmpeg-python
@@ -31,7 +29,7 @@ from faster_whisper import WhisperModel
 # ──────────────────────────────────────────────
 #  Constants
 # ──────────────────────────────────────────────
-APP_TITLE  = "Caption Maker  ⚡  Optimized"
+APP_TITLE  = "Caption Maker  ⚡  Max Speed"
 APP_WIDTH  = 660
 APP_HEIGHT = 580
 WHISPER_MODEL_SIZE = "base.en"   # tiny.en | base.en — change freely
@@ -113,10 +111,14 @@ class TranscriptionWorker:
             # ── 3. Load model ────────────────────────────────
             self.cb["status"]("Loading AI model…")
             self.cb["progress"](None)
+            cpu_cores = os.cpu_count() or 4
+            self.cb["status"](f"Loading AI model… ({cpu_cores} CPU threads)")
             model = WhisperModel(
                 WHISPER_MODEL_SIZE,
                 device="cpu",
                 compute_type="int8",
+                cpu_threads=cpu_cores,  # use ALL physical cores
+                num_workers=2,          # parallel segment decoding workers
             )
 
             # ── 4. Transcribe (streaming) ────────────────────
@@ -156,6 +158,7 @@ class TranscriptionWorker:
                     ac=1, ar=16000,
                     acodec="pcm_s16le",
                     vn=None,
+                    af="loudnorm",   # normalise volume → cleaner input for Whisper
                 )
                 .overwrite_output()
                 .run(quiet=True)
@@ -176,13 +179,15 @@ class TranscriptionWorker:
 
         segments_gen, _info = model.transcribe(
             wav_path,
-            beam_size=1,                    # greedy — 3-5× faster, negligible loss
-            vad_filter=True,                # skip silence
+            beam_size=1,                       # greedy — 3-5× faster, negligible loss
+            temperature=0,                     # no temperature fallback retries
+            vad_filter=True,                   # skip silence
             vad_parameters=dict(
                 min_silence_duration_ms=300,
             ),
             condition_on_previous_text=False,  # prevents context drift
             no_speech_threshold=0.6,           # skip low-confidence silent segments
+            compression_ratio_threshold=2.4,   # reject garbage tokens early
             word_timestamps=False,
         )
 
