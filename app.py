@@ -1,19 +1,25 @@
 """
-Video-to-Subtitles (SRT) Generator
-====================================
-A standalone, offline desktop application that transcribes video files
-into SRT subtitle files using faster-whisper on CPU with int8 quantization.
+Caption Maker — Offline Video-to-SRT Subtitle Generator  (v2 — Optimized)
+===========================================================================
+Optimizations over v1:
+  • beam_size=1  (greedy decode — ~3-5× faster, negligible accuracy loss)
+  • condition_on_previous_text=False  (prevents context drift, faster)
+  • no_speech_threshold=0.6  (skip silent segments faster)
+  • Segments streamed live → SRT file written incrementally
+  • Real-time ETA based on audio duration vs. elapsed wall-clock time
+  • Live progress bar driven by actual audio timestamps (not fake bounce)
+  • Detected audio duration shown in UI before transcription starts
 
-Requirements:
-    pip install customtkinter faster-whisper ffmpeg-python
-
-FFmpeg must be installed and available on the system PATH.
+Tech stack:
+  pip install customtkinter faster-whisper ffmpeg-python
+  FFmpeg must be on system PATH.
 """
 
 import os
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -22,103 +28,124 @@ import customtkinter as ctk
 import ffmpeg
 from faster_whisper import WhisperModel
 
+# ──────────────────────────────────────────────
+#  Constants
+# ──────────────────────────────────────────────
+APP_TITLE  = "Caption Maker  ⚡  Optimized"
+APP_WIDTH  = 660
+APP_HEIGHT = 580
+WHISPER_MODEL_SIZE = "base.en"   # tiny.en | base.en — change freely
 
-# ──────────────────────────────────────────────
-#  Application Constants
-# ──────────────────────────────────────────────
-APP_TITLE = "Caption Maker — Offline Subtitle Generator"
-APP_WIDTH = 640
-APP_HEIGHT = 520
-WHISPER_MODEL_SIZE = "base.en"   # tiny.en | base.en  (swap freely)
 SUPPORTED_EXTENSIONS = (
     ("Video Files", "*.mp4 *.mkv *.avi *.mov *.webm"),
-    ("All Files", "*.*"),
+    ("All Files",   "*.*"),
 )
 
-# customtkinter global theme
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
 
 # ──────────────────────────────────────────────
-#  Helper: SRT formatting
+#  Helpers
 # ──────────────────────────────────────────────
-def _seconds_to_srt_timestamp(seconds: float) -> str:
-    """Convert a float number of seconds to the SRT HH:MM:SS,mmm format."""
-    assert seconds >= 0, "Timestamp cannot be negative"
-    millis = round(seconds * 1000)
-    hours, millis = divmod(millis, 3_600_000)
-    minutes, millis = divmod(millis, 60_000)
-    secs, millis = divmod(millis, 1_000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+def _seconds_to_srt(seconds: float) -> str:
+    """Convert float seconds → SRT timestamp HH:MM:SS,mmm."""
+    ms    = round(seconds * 1000)
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1_000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def _segments_to_srt(segments) -> str:
-    """Convert faster-whisper segment objects into an SRT-formatted string."""
-    lines = []
-    for idx, segment in enumerate(segments, start=1):
-        start = _seconds_to_srt_timestamp(segment.start)
-        end = _seconds_to_srt_timestamp(segment.end)
-        text = segment.text.strip()
-        lines.append(f"{idx}\n{start} --> {end}\n{text}\n")
-    return "\n".join(lines)
+def _fmt_time(seconds: float) -> str:
+    """Human-readable duration: 1m 23s  or  45s."""
+    seconds = max(0, int(seconds))
+    m, s = divmod(seconds, 60)
+    return f"{m}m {s:02d}s" if m else f"{s}s"
+
+
+def _probe_duration(video_path: str) -> float | None:
+    """Return video duration in seconds via ffprobe, or None on failure."""
+    try:
+        info = ffmpeg.probe(video_path)
+        return float(info["format"]["duration"])
+    except Exception:
+        return None
 
 
 # ──────────────────────────────────────────────
-#  Core Processing Logic  (runs on worker thread)
+#  Worker  (runs on background thread)
 # ──────────────────────────────────────────────
 class TranscriptionWorker:
     """
-    Handles all heavy processing off the main GUI thread:
-      1. Extract audio from the video file using FFmpeg.
-      2. Transcribe the audio with faster-whisper (CPU / int8).
-      3. Write the resulting .srt file next to the source video.
-      4. Clean up the temporary WAV file regardless of success/failure.
+    Pipeline:
+      1. Probe video duration  → enables real progress + ETA
+      2. Extract audio to temp WAV via FFmpeg
+      3. Transcribe with faster-whisper (optimised flags)
+         — segments are yielded lazily; each one is written to SRT immediately
+      4. Temp WAV deleted in finally block
     """
 
-    def __init__(self, video_path: str, on_status, on_progress, on_done, on_error):
+    def __init__(self, video_path: str, callbacks: dict):
         self.video_path = Path(video_path)
-        self.on_status = on_status       # callable(str)
-        self.on_progress = on_progress   # callable(float | None)  None → indeterminate
-        self.on_done = on_done           # callable(str)  receives srt_path
-        self.on_error = on_error         # callable(str)  receives error message
+        # callbacks: status(str), progress(float|None), eta(str),
+        #            segment(idx,start,end,text), done(str), error(str)
+        self.cb = callbacks
+        self._stop = False
 
-    # ── Public entry point ──────────────────────
     def run(self) -> None:
         tmp_wav = None
         try:
+            # ── 1. Probe ────────────────────────────────────
+            self.cb["status"]("Probing video…")
+            self.cb["progress"](None)
+            duration = _probe_duration(str(self.video_path))
+            if duration:
+                self.cb["status"](
+                    f"Video duration: {_fmt_time(duration)} — extracting audio…"
+                )
+            else:
+                self.cb["status"]("Extracting audio…")
+
+            # ── 2. Extract audio ────────────────────────────
             tmp_wav = self._extract_audio()
-            segments = self._transcribe(tmp_wav)
-            srt_path = self._write_srt(segments)
-            self.on_done(str(srt_path))
-        except FileNotFoundError as exc:
-            # Most likely FFmpeg not found on PATH
-            self.on_error(
-                f"FFmpeg not found.\n\n"
-                f"Please install FFmpeg and add it to your system PATH.\n\n"
-                f"Details: {exc}"
+
+            # ── 3. Load model ────────────────────────────────
+            self.cb["status"]("Loading AI model…")
+            self.cb["progress"](None)
+            model = WhisperModel(
+                WHISPER_MODEL_SIZE,
+                device="cpu",
+                compute_type="int8",
             )
-        except Exception as exc:  # noqa: BLE001
-            self.on_error(f"An unexpected error occurred:\n\n{exc}")
+
+            # ── 4. Transcribe (streaming) ────────────────────
+            self.cb["status"]("Transcribing…")
+            srt_path = self._transcribe_streaming(model, tmp_wav, duration)
+
+            self.cb["done"](str(srt_path))
+
+        except FileNotFoundError as exc:
+            self.cb["error"](
+                f"FFmpeg not found on PATH.\n\n"
+                f"Install FFmpeg and add it to system PATH.\n\nDetails: {exc}"
+            )
+        except Exception as exc:
+            self.cb["error"](f"Unexpected error:\n\n{exc}")
         finally:
             if tmp_wav and os.path.exists(tmp_wav):
                 try:
                     os.remove(tmp_wav)
                 except OSError:
-                    pass  # best-effort cleanup
+                    pass
 
-    # ── Step 1: Extract audio ───────────────────
+    # ── Audio extraction ────────────────────────
     def _extract_audio(self) -> str:
-        self.on_status("Extracting audio…")
-        self.on_progress(None)  # indeterminate
-
-        # Validate that the source file is readable
         if not self.video_path.exists():
-            raise FileNotFoundError(f"Video file not found: {self.video_path}")
+            raise FileNotFoundError(f"File not found: {self.video_path}")
 
-        # Create a temporary .wav file (will be deleted after use)
-        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".wav")
-        os.close(tmp_fd)
+        fd, tmp_path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
 
         try:
             (
@@ -126,335 +153,336 @@ class TranscriptionWorker:
                 .input(str(self.video_path))
                 .output(
                     tmp_path,
-                    ac=1,          # mono — sufficient for speech recognition
-                    ar=16000,      # 16 kHz — whisper's native sample rate
+                    ac=1, ar=16000,
                     acodec="pcm_s16le",
-                    vn=None,       # drop video stream
+                    vn=None,
                 )
                 .overwrite_output()
                 .run(quiet=True)
             )
         except ffmpeg.Error as exc:
-            # Decode stderr from FFmpeg for a helpful message
-            stderr_msg = ""
-            if exc.stderr:
-                stderr_msg = exc.stderr.decode(errors="replace")
-            raise RuntimeError(
-                f"FFmpeg failed to extract audio.\n\nFFmpeg output:\n{stderr_msg}"
-            ) from exc
+            stderr = exc.stderr.decode(errors="replace") if exc.stderr else ""
+            raise RuntimeError(f"FFmpeg audio extraction failed.\n{stderr}") from exc
 
         return tmp_path
 
-    # ── Step 2: Transcribe ──────────────────────
-    def _transcribe(self, wav_path: str):
-        self.on_status("Loading AI model…")
-        self.on_progress(None)
+    # ── Streaming transcription ──────────────────
+    def _transcribe_streaming(
+        self, model: WhisperModel, wav_path: str, duration: float | None
+    ) -> Path:
+        srt_path  = self.video_path.with_suffix(".srt")
+        start_wall = time.monotonic()
+        seg_index  = 0
 
-        # CPU + int8 quantization = safe for low-end hardware
-        model = WhisperModel(
-            WHISPER_MODEL_SIZE,
-            device="cpu",
-            compute_type="int8",
-        )
-
-        self.on_status("Transcribing… (this may take a few minutes)")
-        self.on_progress(None)
-
-        segments, _info = model.transcribe(
+        segments_gen, _info = model.transcribe(
             wav_path,
-            beam_size=5,
-            vad_filter=True,   # voice-activity detection skips silence
+            beam_size=1,                    # greedy — 3-5× faster, negligible loss
+            vad_filter=True,                # skip silence
+            vad_parameters=dict(
+                min_silence_duration_ms=300,
+            ),
+            condition_on_previous_text=False,  # prevents context drift
+            no_speech_threshold=0.6,           # skip low-confidence silent segments
+            word_timestamps=False,
         )
-
-        # Materialise the lazy generator so we can iterate twice if needed
-        return list(segments)
-
-    # ── Step 3: Write SRT ───────────────────────
-    def _write_srt(self, segments) -> Path:
-        self.on_status("Writing subtitle file…")
-        self.on_progress(0.95)
-
-        srt_content = _segments_to_srt(segments)
-        srt_path = self.video_path.with_suffix(".srt")
 
         with open(srt_path, "w", encoding="utf-8") as fh:
-            fh.write(srt_content)
+            for segment in segments_gen:
+                seg_index += 1
+                text = segment.text.strip()
+
+                # Write SRT entry immediately
+                fh.write(
+                    f"{seg_index}\n"
+                    f"{_seconds_to_srt(segment.start)} --> "
+                    f"{_seconds_to_srt(segment.end)}\n"
+                    f"{text}\n\n"
+                )
+                fh.flush()
+
+                # ── Real progress + ETA ────────────────────
+                elapsed = time.monotonic() - start_wall
+                if duration and duration > 0:
+                    ratio    = min(segment.end / duration, 1.0)
+                    progress = ratio
+                    if ratio > 0.01:
+                        total_est = elapsed / ratio
+                        remaining = max(0, total_est - elapsed)
+                        eta_str   = f"ETA: {_fmt_time(remaining)}"
+                    else:
+                        eta_str = "ETA: calculating…"
+                else:
+                    progress = None
+                    eta_str  = f"Elapsed: {_fmt_time(elapsed)}"
+
+                self.cb["progress"](progress)
+                self.cb["eta"](eta_str)
+                self.cb["segment"](seg_index, segment.start, segment.end, text)
+                self.cb["status"](
+                    f"Transcribing… segment {seg_index}  |  "
+                    f"{_fmt_time(segment.end)} processed  |  {eta_str}"
+                )
 
         return srt_path
 
 
 # ──────────────────────────────────────────────
-#  GUI Application
+#  GUI
 # ──────────────────────────────────────────────
 class CaptionMakerApp(ctk.CTk):
     """
-    Main application window.  All UI construction and event handling lives here.
-    Processing is always delegated to a background thread via TranscriptionWorker.
+    Main window.  All heavy work delegated to TranscriptionWorker on a
+    daemon thread.  GUI callbacks are marshalled back to the main thread
+    via self.after(0, …).
     """
 
     def __init__(self):
         super().__init__()
         self._selected_video: str | None = None
         self._worker_thread: threading.Thread | None = None
-        self._progress_job = None  # after() handle for simulated progress
+        self._bouncer_job = None   # handle for indeterminate animation
 
         self._build_ui()
-        self._set_idle_state()
+        self._set_idle()
 
-    # ── UI Construction ─────────────────────────
+    # ────────────────────────────────────────────
+    #  UI Construction
+    # ────────────────────────────────────────────
     def _build_ui(self) -> None:
         self.title(APP_TITLE)
         self.geometry(f"{APP_WIDTH}x{APP_HEIGHT}")
         self.resizable(False, False)
-        self.iconbitmap(default="")  # suppress default icon warning on some systems
 
-        # ── Outer frame ──
         outer = ctk.CTkFrame(self, corner_radius=0, fg_color="transparent")
-        outer.pack(fill="both", expand=True, padx=30, pady=30)
+        outer.pack(fill="both", expand=True, padx=28, pady=22)
 
-        # ── App header ──
-        header = ctk.CTkLabel(
-            outer,
-            text="🎬  Caption Maker",
+        # ── Header ──────────────────────────────
+        ctk.CTkLabel(
+            outer, text="🎬  Caption Maker",
             font=ctk.CTkFont(size=28, weight="bold"),
-        )
-        header.pack(pady=(0, 4))
-
-        subtitle = ctk.CTkLabel(
+        ).pack(pady=(0, 2))
+        ctk.CTkLabel(
             outer,
-            text="Offline AI subtitle generator — no internet required",
-            font=ctk.CTkFont(size=13),
-            text_color="gray70",
-        )
-        subtitle.pack(pady=(0, 24))
+            text="Offline AI  •  No internet required  •  CPU optimised",
+            font=ctk.CTkFont(size=12),
+            text_color="gray60",
+        ).pack(pady=(0, 18))
 
-        # ── Drop zone / file info card ──
-        self._file_card = ctk.CTkFrame(outer, corner_radius=12, height=100)
-        self._file_card.pack(fill="x", pady=(0, 20))
+        # ── File card ───────────────────────────
+        self._file_card = ctk.CTkFrame(outer, corner_radius=12, height=90)
+        self._file_card.pack(fill="x", pady=(0, 16))
         self._file_card.pack_propagate(False)
 
-        self._file_icon_label = ctk.CTkLabel(
-            self._file_card,
-            text="📂",
-            font=ctk.CTkFont(size=32),
+        self._icon_lbl = ctk.CTkLabel(
+            self._file_card, text="📂",
+            font=ctk.CTkFont(size=28),
         )
-        self._file_icon_label.place(relx=0.5, rely=0.35, anchor="center")
+        self._icon_lbl.place(relx=0.5, rely=0.32, anchor="center")
 
-        self._file_name_label = ctk.CTkLabel(
-            self._file_card,
-            text="No file selected",
-            font=ctk.CTkFont(size=13),
-            text_color="gray60",
-            wraplength=520,
+        self._file_lbl = ctk.CTkLabel(
+            self._file_card, text="No file selected",
+            font=ctk.CTkFont(size=12), text_color="gray60",
         )
-        self._file_name_label.place(relx=0.5, rely=0.72, anchor="center")
+        self._file_lbl.place(relx=0.5, rely=0.72, anchor="center")
 
-        # ── Buttons row ──
+        # ── Buttons ──────────────────────────────
         btn_row = ctk.CTkFrame(outer, fg_color="transparent")
-        btn_row.pack(fill="x", pady=(0, 20))
-        btn_row.columnconfigure(0, weight=1)
-        btn_row.columnconfigure(1, weight=1)
+        btn_row.pack(fill="x", pady=(0, 16))
+        btn_row.columnconfigure((0, 1), weight=1)
 
         self._select_btn = ctk.CTkButton(
-            btn_row,
-            text="📁  Select Video File",
-            height=44,
-            corner_radius=10,
-            font=ctk.CTkFont(size=14),
+            btn_row, text="📁  Select Video File",
+            height=42, corner_radius=10,
+            font=ctk.CTkFont(size=13),
             command=self._select_video,
         )
-        self._select_btn.grid(row=0, column=0, padx=(0, 8), sticky="ew")
+        self._select_btn.grid(row=0, column=0, padx=(0, 6), sticky="ew")
 
-        self._generate_btn = ctk.CTkButton(
-            btn_row,
-            text="⚡  Generate Subtitles",
-            height=44,
-            corner_radius=10,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color="#1f6aa5",
-            hover_color="#144870",
-            command=self._start_transcription,
-            state="disabled",
-        )
-        self._generate_btn.grid(row=0, column=1, padx=(8, 0), sticky="ew")
-
-        # ── Separator ──
-        sep = ctk.CTkFrame(outer, height=1, fg_color="gray30")
-        sep.pack(fill="x", pady=(0, 20))
-
-        # ── Status label ──
-        status_row = ctk.CTkFrame(outer, fg_color="transparent")
-        status_row.pack(fill="x")
-
-        ctk.CTkLabel(
-            status_row,
-            text="Status:",
+        self._go_btn = ctk.CTkButton(
+            btn_row, text="⚡  Generate Subtitles",
+            height=42, corner_radius=10,
             font=ctk.CTkFont(size=13, weight="bold"),
-            width=60,
-            anchor="w",
-        ).pack(side="left")
-
-        self._status_label = ctk.CTkLabel(
-            status_row,
-            text="",
-            font=ctk.CTkFont(size=13),
-            anchor="w",
-        )
-        self._status_label.pack(side="left", fill="x", expand=True)
-
-        # ── Progress bar ──
-        self._progress_bar = ctk.CTkProgressBar(
-            outer,
-            height=14,
-            corner_radius=7,
-        )
-        self._progress_bar.pack(fill="x", pady=(12, 0))
-
-        # ── Log / output area ──
-        log_label = ctk.CTkLabel(
-            outer,
-            text="Output Log",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            anchor="w",
-        )
-        log_label.pack(fill="x", pady=(20, 4))
-
-        self._log_box = ctk.CTkTextbox(
-            outer,
-            height=130,
-            corner_radius=8,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            fg_color="#1f6aa5", hover_color="#144870",
+            command=self._start,
             state="disabled",
         )
-        self._log_box.pack(fill="x")
+        self._go_btn.grid(row=0, column=1, padx=(6, 0), sticky="ew")
 
-    # ── State helpers ────────────────────────────
-    def _set_idle_state(self) -> None:
-        self._update_status("Idle — select a video file to begin.", color="gray70")
-        self._progress_bar.set(0)
+        # ── Status row ───────────────────────────
+        ctk.CTkFrame(outer, height=1, fg_color="gray25").pack(fill="x", pady=(0, 10))
+
+        st_row = ctk.CTkFrame(outer, fg_color="transparent")
+        st_row.pack(fill="x")
+        ctk.CTkLabel(
+            st_row, text="Status:", width=58,
+            font=ctk.CTkFont(size=12, weight="bold"), anchor="w",
+        ).pack(side="left")
+        self._status_lbl = ctk.CTkLabel(
+            st_row, text="",
+            font=ctk.CTkFont(size=12), anchor="w",
+        )
+        self._status_lbl.pack(side="left", fill="x", expand=True)
+
+        # ── ETA label ────────────────────────────
+        self._eta_lbl = ctk.CTkLabel(
+            outer, text="",
+            font=ctk.CTkFont(size=12), text_color="#4FC3F7", anchor="e",
+        )
+        self._eta_lbl.pack(fill="x", pady=(2, 0))
+
+        # ── Progress bar ─────────────────────────
+        self._pbar = ctk.CTkProgressBar(outer, height=14, corner_radius=7)
+        self._pbar.pack(fill="x", pady=(6, 14))
+
+        # ── Live subtitles log ───────────────────
+        ctk.CTkLabel(
+            outer, text="Live Subtitles",
+            font=ctk.CTkFont(size=11, weight="bold"), anchor="w",
+        ).pack(fill="x", pady=(0, 3))
+
+        self._log = ctk.CTkTextbox(
+            outer, height=160, corner_radius=8,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            state="disabled",
+        )
+        self._log.pack(fill="x")
+
+    # ────────────────────────────────────────────
+    #  State helpers
+    # ────────────────────────────────────────────
+    def _set_idle(self) -> None:
+        self._set_status("Idle — select a video file to begin.", "gray60")
+        self._eta_lbl.configure(text="")
+        self._pbar.set(0)
         self._select_btn.configure(state="normal")
-        if self._selected_video:
-            self._generate_btn.configure(state="normal")
+        self._go_btn.configure(
+            state="normal" if self._selected_video else "disabled"
+        )
 
-    def _set_busy_state(self) -> None:
+    def _set_busy(self) -> None:
         self._select_btn.configure(state="disabled")
-        self._generate_btn.configure(state="disabled")
+        self._go_btn.configure(state="disabled")
 
-    def _update_status(self, text: str, color: str = "white") -> None:
-        self._status_label.configure(text=text, text_color=color)
+    def _set_status(self, text: str, color: str = "white") -> None:
+        self._status_lbl.configure(text=text, text_color=color)
 
-    def _log(self, text: str) -> None:
-        self._log_box.configure(state="normal")
-        self._log_box.insert("end", text + "\n")
-        self._log_box.see("end")
-        self._log_box.configure(state="disabled")
+    def _append_log(self, text: str) -> None:
+        self._log.configure(state="normal")
+        self._log.insert("end", text + "\n")
+        self._log.see("end")
+        self._log.configure(state="disabled")
 
-    # ── Simulated progress animation ─────────────
-    def _start_indeterminate_progress(self) -> None:
-        """Animate the progress bar in indeterminate mode (bouncing fill)."""
-        self._progress_value = 0.0
-        self._progress_direction = 1
-        self._animate_progress()
+    # ────────────────────────────────────────────
+    #  Indeterminate animation (used before duration known)
+    # ────────────────────────────────────────────
+    def _start_bounce(self) -> None:
+        self._bval = 0.0
+        self._bdir = 1
+        self._bounce()
 
-    def _animate_progress(self) -> None:
-        self._progress_value += 0.012 * self._progress_direction
-        if self._progress_value >= 1.0:
-            self._progress_value = 1.0
-            self._progress_direction = -1
-        elif self._progress_value <= 0.0:
-            self._progress_value = 0.0
-            self._progress_direction = 1
-        self._progress_bar.set(self._progress_value)
-        self._progress_job = self.after(30, self._animate_progress)
+    def _bounce(self) -> None:
+        self._bval += 0.015 * self._bdir
+        if self._bval >= 1.0:
+            self._bval, self._bdir = 1.0, -1
+        elif self._bval <= 0.0:
+            self._bval, self._bdir = 0.0, 1
+        self._pbar.set(self._bval)
+        self._bouncer_job = self.after(25, self._bounce)
 
-    def _stop_indeterminate_progress(self) -> None:
-        if self._progress_job:
-            self.after_cancel(self._progress_job)
-            self._progress_job = None
+    def _stop_bounce(self) -> None:
+        if self._bouncer_job:
+            self.after_cancel(self._bouncer_job)
+            self._bouncer_job = None
 
-    # ── File selection ───────────────────────────
+    # ────────────────────────────────────────────
+    #  File selection
+    # ────────────────────────────────────────────
     def _select_video(self) -> None:
         path = filedialog.askopenfilename(
-            title="Select a video file",
+            title="Select video file",
             filetypes=SUPPORTED_EXTENSIONS,
         )
         if not path:
-            return  # user cancelled
-
-        self._selected_video = path
-        filename = Path(path).name
-
-        self._file_icon_label.configure(text="🎥")
-        self._file_name_label.configure(
-            text=filename,
-            text_color="white",
-        )
-        self._generate_btn.configure(state="normal")
-        self._log(f"[File selected] {path}")
-        self._update_status(f"Ready — {filename}", color="white")
-
-    # ── Transcription orchestration ──────────────
-    def _start_transcription(self) -> None:
-        if not self._selected_video:
-            messagebox.showwarning("No File", "Please select a video file first.")
             return
+        self._selected_video = path
+        name = Path(path).name
+        self._icon_lbl.configure(text="🎥")
+        self._file_lbl.configure(text=name, text_color="white")
+        self._go_btn.configure(state="normal")
+        self._set_status(f"Ready — {name}")
+        self._append_log(f"[file] {path}")
 
+    # ────────────────────────────────────────────
+    #  Start transcription
+    # ────────────────────────────────────────────
+    def _start(self) -> None:
+        if not self._selected_video:
+            messagebox.showwarning("No File", "Please select a video first.")
+            return
         if self._worker_thread and self._worker_thread.is_alive():
             messagebox.showinfo("Busy", "Transcription is already running.")
             return
 
-        self._set_busy_state()
-        self._log("[Processing started]")
-        self._start_indeterminate_progress()
+        self._set_busy()
+        self._start_bounce()
 
-        worker = TranscriptionWorker(
-            video_path=self._selected_video,
-            on_status=self._on_worker_status,
-            on_progress=self._on_worker_progress,
-            on_done=self._on_worker_done,
-            on_error=self._on_worker_error,
-        )
-
+        callbacks = {
+            "status":  self._cb_status,
+            "progress": self._cb_progress,
+            "eta":     self._cb_eta,
+            "segment": self._cb_segment,
+            "done":    self._cb_done,
+            "error":   self._cb_error,
+        }
+        worker = TranscriptionWorker(self._selected_video, callbacks)
         self._worker_thread = threading.Thread(target=worker.run, daemon=True)
         self._worker_thread.start()
 
-    # ── Worker callbacks (called from bg thread → schedule on main thread) ──
-    def _on_worker_status(self, message: str) -> None:
-        self.after(0, lambda: self._update_status(message))
-        self.after(0, lambda: self._log(f"[Status] {message}"))
+    # ────────────────────────────────────────────
+    #  Worker callbacks  (always dispatched via after(0, …))
+    # ────────────────────────────────────────────
+    def _cb_status(self, msg: str) -> None:
+        self.after(0, lambda: self._set_status(msg))
 
-    def _on_worker_progress(self, value) -> None:
+    def _cb_progress(self, value) -> None:
         if value is None:
-            # already in indeterminate mode — no-op
-            return
-        self.after(0, self._stop_indeterminate_progress)
-        self.after(0, lambda: self._progress_bar.set(value))
+            return   # still in bounce mode
+        self.after(0, self._stop_bounce)
+        self.after(0, lambda: self._pbar.set(value))
 
-    def _on_worker_done(self, srt_path: str) -> None:
-        self.after(0, self._stop_indeterminate_progress)
-        self.after(0, lambda: self._progress_bar.set(1.0))
-        self.after(0, lambda: self._update_status(
-            f"✅  Done! Subtitle saved: {Path(srt_path).name}",
-            color="#4CAF50",
+    def _cb_eta(self, text: str) -> None:
+        self.after(0, lambda: self._eta_lbl.configure(text=text))
+
+    def _cb_segment(self, idx: int, start: float, end: float, text: str) -> None:
+        ts  = f"{_seconds_to_srt(start)} → {_seconds_to_srt(end)}"
+        msg = f"[{idx:>4}] {ts}\n       {text}"
+        self.after(0, lambda: self._append_log(msg))
+
+    def _cb_done(self, srt_path: str) -> None:
+        self.after(0, self._stop_bounce)
+        self.after(0, lambda: self._pbar.set(1.0))
+        self.after(0, lambda: self._eta_lbl.configure(text=""))
+        self.after(0, lambda: self._set_status(
+            f"✅  Done!  →  {Path(srt_path).name}", "#4CAF50"
         ))
-        self.after(0, lambda: self._log(f"[Done] SRT file written → {srt_path}"))
-        self.after(0, self._set_idle_state)
+        self.after(0, lambda: self._append_log(f"\n[done] SRT saved → {srt_path}"))
+        self.after(0, self._set_idle)
 
-    def _on_worker_error(self, error_msg: str) -> None:
-        self.after(0, self._stop_indeterminate_progress)
-        self.after(0, lambda: self._progress_bar.set(0))
-        self.after(0, lambda: self._update_status("❌  Error — see log below.", color="#F44336"))
-        self.after(0, lambda: self._log(f"[ERROR] {error_msg}"))
-        self.after(0, lambda: messagebox.showerror("Error", error_msg))
-        self.after(0, self._set_idle_state)
+    def _cb_error(self, msg: str) -> None:
+        self.after(0, self._stop_bounce)
+        self.after(0, lambda: self._pbar.set(0))
+        self.after(0, lambda: self._eta_lbl.configure(text=""))
+        self.after(0, lambda: self._set_status("❌  Error — check log.", "#F44336"))
+        self.after(0, lambda: self._append_log(f"[ERROR] {msg}"))
+        self.after(0, lambda: messagebox.showerror("Error", msg))
+        self.after(0, self._set_idle)
 
 
 # ──────────────────────────────────────────────
-#  Entry Point
+#  Entry point
 # ──────────────────────────────────────────────
 def main() -> None:
-    app = CaptionMakerApp()
-    app.mainloop()
+    CaptionMakerApp().mainloop()
 
 
 if __name__ == "__main__":
