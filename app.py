@@ -1,12 +1,12 @@
 """
-Caption Maker — Offline Video-to-SRT Subtitle Generator  (v3 — Max CPU Speed)
+Caption Maker — Offline Video-to-SRT Subtitle Generator  (v4 — Precise Sync)
 ===============================================================================
-Optimizations over v2:
-  • cpu_threads=os.cpu_count()  (use ALL physical cores for CTranslate2 math)
-  • num_workers=2               (parallel segment decoding workers)
-  • temperature=0               (no fallback retries on uncertain segments)
-  • compression_ratio_threshold=2.4  (reject garbage tokens earlier)
-  • loudnorm FFmpeg filter      (audio normalisation → cleaner input = faster decode)
+Fixes in v4:
+  • word_timestamps=True        → subtitle starts/ends at exact spoken word
+  • no_speech_prob filter       → music/noise segments silently dropped (no hallucination)
+  • log_prob_threshold=-0.8     → low-confidence garbage segments skipped
+  • Removed loudnorm            → it was a slow 2-pass FFmpeg filter; now uses dynaudnorm (1-pass)
+  • SRT timestamps from words[0].start → words[-1].end (frame-accurate)
 
 Tech stack:
   pip install customtkinter faster-whisper ffmpeg-python
@@ -29,7 +29,7 @@ from faster_whisper import WhisperModel
 # ──────────────────────────────────────────────
 #  Constants
 # ──────────────────────────────────────────────
-APP_TITLE  = "Caption Maker  ⚡  Max Speed"
+APP_TITLE  = "Caption Maker  🎯  Precise Sync"
 APP_WIDTH  = 660
 APP_HEIGHT = 580
 WHISPER_MODEL_SIZE = "base.en"   # tiny.en | base.en — change freely
@@ -158,7 +158,7 @@ class TranscriptionWorker:
                     ac=1, ar=16000,
                     acodec="pcm_s16le",
                     vn=None,
-                    af="loudnorm",   # normalise volume → cleaner input for Whisper
+                    af="dynaudnorm",  # single-pass volume normalisation (faster than loudnorm)
                 )
                 .overwrite_output()
                 .run(quiet=True)
@@ -177,38 +177,64 @@ class TranscriptionWorker:
         start_wall = time.monotonic()
         seg_index  = 0
 
+        # Segments with no_speech_prob above this → music/noise → skip entirely
+        NO_SPEECH_LIMIT = 0.60
+
         segments_gen, _info = model.transcribe(
             wav_path,
-            beam_size=1,                       # greedy — 3-5× faster, negligible loss
-            temperature=0,                     # no temperature fallback retries
-            vad_filter=True,                   # skip silence
+            beam_size=1,                       # greedy — 3-5× faster
+            temperature=0,                     # no fallback retries
+            vad_filter=True,                   # strip silence before decode
             vad_parameters=dict(
-                min_silence_duration_ms=300,
+                min_silence_duration_ms=250,   # tighter silence detection
+                speech_pad_ms=100,             # don't clip speech edges
             ),
-            condition_on_previous_text=False,  # prevents context drift
-            no_speech_threshold=0.6,           # skip low-confidence silent segments
-            compression_ratio_threshold=2.4,   # reject garbage tokens early
-            word_timestamps=False,
+            condition_on_previous_text=False,  # prevents context drift on music
+            no_speech_threshold=0.60,          # VAD pre-filter
+            log_prob_threshold=-0.8,           # skip low-confidence garbage
+            compression_ratio_threshold=2.4,   # reject repetition/hallucination
+            word_timestamps=True,              # ← KEY: exact per-word start/end
         )
 
         with open(srt_path, "w", encoding="utf-8") as fh:
             for segment in segments_gen:
-                seg_index += 1
-                text = segment.text.strip()
 
-                # Write SRT entry immediately
+                # ── Hallucination / music filter ──────────────────────
+                # Whisper scores each segment: no_speech_prob near 1.0
+                # means it's music, noise, or silence — not real speech.
+                # We silently drop these so no ghost subtitles appear.
+                if segment.no_speech_prob > NO_SPEECH_LIMIT:
+                    continue
+
+                text = segment.text.strip()
+                if not text:
+                    continue
+
+                # ── Precise timestamps from word-level data ───────────
+                # words[0].start = exact moment speech begins
+                # words[-1].end  = exact moment last word finishes
+                # This replaces imprecise segment-level start/end.
+                if segment.words:
+                    seg_start = segment.words[0].start
+                    seg_end   = segment.words[-1].end
+                else:
+                    seg_start = segment.start
+                    seg_end   = segment.end
+
+                seg_index += 1
+
                 fh.write(
                     f"{seg_index}\n"
-                    f"{_seconds_to_srt(segment.start)} --> "
-                    f"{_seconds_to_srt(segment.end)}\n"
+                    f"{_seconds_to_srt(seg_start)} --> "
+                    f"{_seconds_to_srt(seg_end)}\n"
                     f"{text}\n\n"
                 )
                 fh.flush()
 
-                # ── Real progress + ETA ────────────────────
+                # ── Real progress + ETA ───────────────────────────────
                 elapsed = time.monotonic() - start_wall
                 if duration and duration > 0:
-                    ratio    = min(segment.end / duration, 1.0)
+                    ratio    = min(seg_end / duration, 1.0)
                     progress = ratio
                     if ratio > 0.01:
                         total_est = elapsed / ratio
@@ -222,10 +248,10 @@ class TranscriptionWorker:
 
                 self.cb["progress"](progress)
                 self.cb["eta"](eta_str)
-                self.cb["segment"](seg_index, segment.start, segment.end, text)
+                self.cb["segment"](seg_index, seg_start, seg_end, text)
                 self.cb["status"](
                     f"Transcribing… segment {seg_index}  |  "
-                    f"{_fmt_time(segment.end)} processed  |  {eta_str}"
+                    f"{_fmt_time(seg_end)} processed  |  {eta_str}"
                 )
 
         return srt_path
