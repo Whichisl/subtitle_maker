@@ -177,12 +177,14 @@ class TranscriptionWorker:
         start_wall = time.monotonic()
         seg_index  = 0
 
-        # Segments with no_speech_prob above this → music/noise → skip entirely
-        NO_SPEECH_LIMIT = 0.60
+        # Segments with no_speech_prob above this → pure music/noise → skip
+        # 0.90 = only skips segments Whisper is 90%+ sure are NOT speech
+        # Do NOT set this below 0.80 or real dialogue will be cut
+        NO_SPEECH_LIMIT = 0.90
 
         segments_gen, _info = model.transcribe(
             wav_path,
-            beam_size=1,                       # greedy — 3-5× faster
+            beam_size=3,                       # balanced — better accuracy than greedy, faster than beam 5
             temperature=0,                     # no fallback retries
             vad_filter=True,                   # strip silence before decode
             vad_parameters=dict(
@@ -190,9 +192,9 @@ class TranscriptionWorker:
                 speech_pad_ms=100,             # don't clip speech edges
             ),
             condition_on_previous_text=False,  # prevents context drift on music
-            no_speech_threshold=0.60,          # VAD pre-filter
-            log_prob_threshold=-0.8,           # skip low-confidence garbage
-            compression_ratio_threshold=2.4,   # reject repetition/hallucination
+            no_speech_threshold=0.80,          # VAD pre-filter (loose — only pure silence)
+            log_prob_threshold=-1.0,           # default — don't over-filter
+            compression_ratio_threshold=2.8,   # only reject extreme repetition
             word_timestamps=True,              # ← KEY: exact per-word start/end
         )
 
