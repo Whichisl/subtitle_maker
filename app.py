@@ -29,10 +29,10 @@ from faster_whisper import WhisperModel
 # ──────────────────────────────────────────────
 #  Constants
 # ──────────────────────────────────────────────
-APP_TITLE  = "Caption Maker  🎯  Precise Sync"
+APP_TITLE  = "Caption Maker  🎬  Netflix Cut"
 APP_WIDTH  = 660
 APP_HEIGHT = 580
-WHISPER_MODEL_SIZE = "base.en"   # tiny.en | base.en — change freely
+WHISPER_MODEL_SIZE = "small.en"  # tiny.en | base.en | small.en | medium.en
 
 SUPPORTED_EXTENSIONS = (
     ("Video Files", "*.mp4 *.mkv *.avi *.mov *.webm"),
@@ -179,8 +179,12 @@ class TranscriptionWorker:
 
         # Segments with no_speech_prob above this → pure music/noise → skip
         # 0.90 = only skips segments Whisper is 90%+ sure are NOT speech
-        # Do NOT set this below 0.80 or real dialogue will be cut
-        NO_SPEECH_LIMIT = 0.90
+        # Lowered to 0.75 so we don't accidentally cut soft speech
+        NO_SPEECH_LIMIT = 0.75
+
+        # Subtitle aesthetic limits
+        MAX_WORDS_PER_SUBTITLE = 8
+        MAX_PAUSE_SECONDS = 0.4
 
         segments_gen, _info = model.transcribe(
             wav_path,
@@ -192,7 +196,7 @@ class TranscriptionWorker:
                 speech_pad_ms=100,             # don't clip speech edges
             ),
             condition_on_previous_text=False,  # prevents context drift on music
-            no_speech_threshold=0.80,          # VAD pre-filter (loose — only pure silence)
+            no_speech_threshold=0.75,          # VAD pre-filter (loose — only pure silence)
             log_prob_threshold=-1.0,           # default — don't over-filter
             compression_ratio_threshold=2.8,   # only reject extreme repetition
             word_timestamps=True,              # ← KEY: exact per-word start/end
@@ -202,59 +206,101 @@ class TranscriptionWorker:
             for segment in segments_gen:
 
                 # ── Hallucination / music filter ──────────────────────
-                # Whisper scores each segment: no_speech_prob near 1.0
-                # means it's music, noise, or silence — not real speech.
-                # We silently drop these so no ghost subtitles appear.
                 if segment.no_speech_prob > NO_SPEECH_LIMIT:
                     continue
 
-                text = segment.text.strip()
-                if not text:
+                if not segment.words:
+                    # Fallback for empty word arrays (rare but possible)
+                    text = segment.text.strip()
+                    if not text:
+                        continue
+                    
+                    seg_index += 1
+                    fh.write(
+                        f"{seg_index}\n"
+                        f"{_seconds_to_srt(segment.start)} --> "
+                        f"{_seconds_to_srt(segment.end)}\n"
+                        f"{text}\n\n"
+                    )
+                    fh.flush()
                     continue
 
-                # ── Precise timestamps from word-level data ───────────
-                # words[0].start = exact moment speech begins
-                # words[-1].end  = exact moment last word finishes
-                # This replaces imprecise segment-level start/end.
-                if segment.words:
-                    seg_start = segment.words[0].start
-                    seg_end   = segment.words[-1].end
-                else:
-                    seg_start = segment.start
-                    seg_end   = segment.end
+                # ── Custom Word Chunking & Pause Splitting ───────────
+                # We group words into visual subtitles based on:
+                # 1. Max word count
+                # 2. Natural gaps/pauses (>0.4s) denoting speaker change or breath
+                
+                chunks = []         # List of {start, end, text} blocks
+                current_chunk = []  # List of current word objects
+                
+                for i, word in enumerate(segment.words):
+                    current_chunk.append(word)
+                    
+                    # Should we split here?
+                    # 1. Did we hit the max word limit?
+                    hit_max_words = len(current_chunk) >= MAX_WORDS_PER_SUBTITLE
+                    
+                    # 2. Is there a big pause after this word?
+                    big_pause = False
+                    if i < len(segment.words) - 1:
+                        next_word = segment.words[i+1]
+                        if next_word.start - word.end > MAX_PAUSE_SECONDS:
+                            big_pause = True
+                            
+                    # 3. Is it the last word?
+                    is_last_word = (i == len(segment.words) - 1)
+                    
+                    if hit_max_words or big_pause or is_last_word:
+                        # Finalize chunk
+                        c_text = "".join(w.word for w in current_chunk).strip()
+                        c_start = current_chunk[0].start
+                        # Add tiny padding to end time so it disappears cleanly (+0.1s max)
+                        c_end = current_chunk[-1].end + 0.1
+                        
+                        chunks.append({
+                            "start": c_start,
+                            "end": c_end,
+                            "text": c_text
+                        })
+                        
+                        # Reset for next block
+                        current_chunk = []
 
-                seg_index += 1
+                # Write assembled chunks
+                for chunk in chunks:
+                    seg_index += 1
+                    fh.write(
+                        f"{seg_index}\n"
+                        f"{_seconds_to_srt(chunk['start'])} --> "
+                        f"{_seconds_to_srt(chunk['end'])}\n"
+                        f"{chunk['text']}\n\n"
+                    )
+                    fh.flush()
 
-                fh.write(
-                    f"{seg_index}\n"
-                    f"{_seconds_to_srt(seg_start)} --> "
-                    f"{_seconds_to_srt(seg_end)}\n"
-                    f"{text}\n\n"
-                )
-                fh.flush()
-
-                # ── Real progress + ETA ───────────────────────────────
-                elapsed = time.monotonic() - start_wall
-                if duration and duration > 0:
-                    ratio    = min(seg_end / duration, 1.0)
-                    progress = ratio
-                    if ratio > 0.01:
-                        total_est = elapsed / ratio
-                        remaining = max(0, total_est - elapsed)
-                        eta_str   = f"ETA: {_fmt_time(remaining)}"
+                    # ── Real progress + ETA (Updates per chunk) ───────────
+                    elapsed = time.monotonic() - start_wall
+                    
+                    # Estimate based on the chunk ending time
+                    if duration and duration > 0:
+                        ratio    = min(chunk['end'] / duration, 1.0)
+                        progress = ratio
+                        if ratio > 0.01:
+                            total_est = elapsed / ratio
+                            remaining = max(0, total_est - elapsed)
+                            eta_str   = f"ETA: {_fmt_time(remaining)}"
+                        else:
+                            eta_str = "ETA: calculating…"
                     else:
-                        eta_str = "ETA: calculating…"
-                else:
-                    progress = None
-                    eta_str  = f"Elapsed: {_fmt_time(elapsed)}"
+                        progress = None
+                        eta_str  = f"Elapsed: {_fmt_time(elapsed)}"
 
-                self.cb["progress"](progress)
-                self.cb["eta"](eta_str)
-                self.cb["segment"](seg_index, seg_start, seg_end, text)
-                self.cb["status"](
-                    f"Transcribing… segment {seg_index}  |  "
-                    f"{_fmt_time(seg_end)} processed  |  {eta_str}"
-                )
+                    self.cb["progress"](progress)
+                    self.cb["eta"](eta_str)
+                    self.cb["segment"](seg_index, chunk['start'], chunk['end'], chunk['text'])
+                    self.cb["status"](
+                        f"Transcribing… sub {seg_index}  |  "
+                        f"{_fmt_time(chunk['end'])} processed  |  {eta_str}"
+                    )
 
         return srt_path
 
