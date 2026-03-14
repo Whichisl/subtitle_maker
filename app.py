@@ -32,7 +32,7 @@ from faster_whisper import WhisperModel
 APP_TITLE  = "Caption Maker  🎬  Netflix Cut"
 APP_WIDTH  = 660
 APP_HEIGHT = 580
-WHISPER_MODEL_SIZE = "small.en"  # tiny.en | base.en | small.en | medium.en
+WHISPER_MODEL_SIZE = "base.en"  # tiny.en | base.en | small.en | medium.en
 
 SUPPORTED_EXTENSIONS = (
     ("Video Files", "*.mp4 *.mkv *.avi *.mov *.webm"),
@@ -179,8 +179,8 @@ class TranscriptionWorker:
 
         # Segments with no_speech_prob above this → pure music/noise → skip
         # 0.90 = only skips segments Whisper is 90%+ sure are NOT speech
-        # Lowered to 0.75 so we don't accidentally cut soft speech
-        NO_SPEECH_LIMIT = 0.75
+        # Relaxed from 0.75 to 0.85 so we don't accidentally cut soft or quiet speech
+        NO_SPEECH_LIMIT = 0.85
 
         # Subtitle aesthetic limits
         MAX_WORDS_PER_SUBTITLE = 8
@@ -192,11 +192,11 @@ class TranscriptionWorker:
             temperature=0,                     # no fallback retries
             vad_filter=True,                   # strip silence before decode
             vad_parameters=dict(
-                min_silence_duration_ms=250,   # tighter silence detection
-                speech_pad_ms=100,             # don't clip speech edges
+                min_silence_duration_ms=500,   # increased to 500ms so we don't aggressively cut
+                speech_pad_ms=400,             # padded to 400ms so we don't clip the start/end of words
             ),
             condition_on_previous_text=False,  # prevents context drift on music
-            no_speech_threshold=0.75,          # VAD pre-filter (loose — only pure silence)
+            no_speech_threshold=0.85,          # relaxed so quiet lines are not thrown out
             log_prob_threshold=-1.0,           # default — don't over-filter
             compression_ratio_threshold=2.8,   # only reject extreme repetition
             word_timestamps=True,              # ← KEY: exact per-word start/end
